@@ -68,32 +68,15 @@ module Ginseng
       # `ConnectionError` は**曖昧**なので再送しない。⚠⚠ `CommandError`（値が数字でない等）は
       # サーバが答えているので、再送しても同じ結果になる。
       #
-      # ⚠ **他のコマンド（`GET` / `SET` / `SETEX` / `EXISTS` / `UNLINK` / `SAVE`）は実質冪等**なので
-      # 従来のまま（`retrying`）。
+      # ⚠ **他のコマンド（`GET` / `SET` / `SETEX` / `EXISTS` / `UNLINK` / `SAVE`）は実質冪等**なので、
+      # 曖昧な失敗でも再送する。どちらの線引きも `transient?` にある (#74)。
       #
       # 🔴🔴 **ここで止めても、下の層が撃ち直したら意味がない。** ⚠⚠ `redis-client` は
       # `reconnect_attempts` の既定が `false` なので**自分では再送しない**（0.30.0 で実測）。
       # ⚠ `Service#initialize` はこの値を渡さないので開きようがないが、**開けば静かに元へ戻る**
       # 性質の前提なので、`test_the_client_itself_does_not_resend` で固定してある。
       def incr(key)
-        cnt ||= 0
-        return redis.call('INCR', create_key(key))
-      rescue RedisClient::CannotConnectError => e
-        cnt += 1
-        # ⚠⚠ **再送した側にも同じ印を付ける。** 🔴 `command` と `retried` が片側にしか
-        # 無いと、**`command: 'INCR'` で絞った operator から再送の経路だけが消える**。
-        @logger.error(error: e, count: cnt, **log_target('INCR', key), retried: true)
-        raise Error, e.message, e.backtrace unless cnt < retry_limit
-        sleep(retry_seconds)
-        retry
-      rescue => e
-        # ⚠ **上げ直す前に残す。** 🔴 再送しないと決めた以上、**この 1 行が
-        # 「進んだかもしれない」唯一の跡**になる。
-        # ⚠⚠ **数えてから出す (#56 Codex P2)。** 🔴 そのまま出すと初回は `count: 0` になり、
-        # **他の経路（再送側）と数が食い違う** — 唯一の跡が実際より少なく見える。
-        cnt += 1
-        @logger.error(error: e, count: cnt, **log_target('INCR', key), retried: false)
-        raise Error, e.message, e.backtrace
+        return retrying('INCR', key, idempotent: false) {redis.call('INCR', create_key(key))}
       end
 
       # ⚠⚠ **`KEYS` で引かない (#70)。** `KEYS` はキーを**パターン**として読むので、
@@ -219,16 +202,33 @@ module Ginseng
         return FILTERED
       end
 
-      # 失敗したら `retry_limit` 回まで撃ち直す（冪等なコマンド用。⚠ `INCR` には使わない）。
-      def retrying(command, key = nil)
+      # 待てば通りうる失敗だけを、`retry_limit` 回まで撃ち直す (#74)。どの失敗も `Error` に包んで上げる。
+      #
+      # ⚠ **上げ直す前に、必ず 1 行残す。** 🔴 `INCR` では、これが「進んだかもしれない」唯一の跡になる。
+      # ⚠ `retried:` は、撃ち直す種類の失敗かどうか（上限に達した最後の行も `true`）。
+      def retrying(command, key = nil, idempotent: true)
         cnt ||= 0
         return yield
       rescue => e
         cnt += 1
-        @logger.error(error: e, count: cnt, **log_target(command, key))
-        raise Error, e.message, e.backtrace unless cnt < retry_limit
+        retried = transient?(e, idempotent:)
+        @logger.error(error: e, count: cnt, **log_target(command, key), retried:)
+        raise Error, e.message, e.backtrace unless retried && cnt < retry_limit
         sleep(retry_seconds)
         retry
+      end
+
+      # 待てば通りうる失敗か (#74)。
+      #
+      # ⚠ **撃ち直す側を並べる。** 🔴 以前は全部の例外を撃ち直していたので、`NoMethodError` や、
+      # サーバーが答えている失敗（`WRONGTYPE` / `OOM` / `MISCONF` / 認証）でも約 2 秒待たせていた。
+      # ⚠ `READONLY` / `MASTERDOWN` も `ConnectionError` に入る（redis-client の分類。昇格で直りうる）。
+      # ⚠ `LOADING` は `ConnectionError` ではないが、Redis の再起動の直後だけ返るので撃ち直す。
+      # redis-client に専用のクラスが無いので、文言の頭で見る。
+      def transient?(error, idempotent:)
+        return error.is_a?(RedisClient::CannotConnectError) unless idempotent
+        return true if error.is_a?(RedisClient::ConnectionError)
+        return error.is_a?(RedisClient::CommandError) && error.message.start_with?('LOADING ')
       end
 
       # 失敗の行に載せる、何をしていたかの手掛かり (#73)。
