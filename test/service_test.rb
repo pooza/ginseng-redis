@@ -100,7 +100,8 @@ module Ginseng
       end
 
       # ⚠ **サーバが答えている失敗も撃ち直さない**（値が数字でない等）。
-      # 🔴 同じ結果になるだけで、待ち時間を伸ばすだけ。
+      # 🔴 同じ結果になるだけで、待ち時間を伸ばすだけ。⚠ `LOADING` は待てば通りうるが、`INCR` では
+      # 線引きを広げていない (#74)。
       def test_incr_does_not_retry_a_command_error
         client = RaisingClient.new(RedisClient::CommandError.new('ERR value is not an integer'))
         @service.instance_variable_set(:@redis, client)
@@ -182,7 +183,8 @@ module Ginseng
           RedisClient::ProtocolError.new('broken'),
           *[
             'WRONGTYPE Operation against a key', 'OOM command not allowed', 'NOAUTH Authentication required.',
-            'MISCONF Redis is configured to save RDB snapshots', 'ERR not a LOADING error'
+            'MISCONF Redis is configured to save RDB snapshots', 'ERR not a LOADING error',
+            'BUSYKEY Target key name already exists.'
           ].map {|message| RedisClient::CommandError.parse(message)},
         ].each do |error|
           idempotent_calls.each do |command, call|
@@ -206,6 +208,7 @@ module Ginseng
           RedisClient::ReadTimeoutError.new('timeout'),
           *[
             'LOADING Redis is loading the dataset in memory',
+            'BUSY Redis is busy running a script.',
             "READONLY You can't write against a read only replica.", 'MASTERDOWN Link with MASTER is down'
           ].map {|message| RedisClient::CommandError.parse(message)},
         ].each do |error|
@@ -216,6 +219,21 @@ module Ginseng
             assert_equal(3, @service.redis.calls, "#{command} #{error.message}")
             assert_equal(3, logger.logs.count {|_, log| log[:retried]})
           end
+        end
+      end
+
+      # ⚠ **設定の回数まで、設定の秒数だけ待ってから撃つ。** 待たないと、一瞬の断で使い切る。
+      def test_retry_follows_the_config
+        {1 => [], 2 => [7], 4 => [7, 7, 7]}.each do |limit, waits|
+          failing_service(RedisClient::ConnectionError.new('closed'))
+          slept = []
+          @service.define_singleton_method(:retry_limit) {limit}
+          @service.define_singleton_method(:retry_seconds) {7}
+          @service.define_singleton_method(:sleep) {|seconds| slept.push(seconds)}
+
+          assert_raise(Error) {@service.get('a:b')}
+          assert_equal(limit, @service.redis.calls)
+          assert_equal(waits, slept)
         end
       end
 

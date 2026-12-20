@@ -11,6 +11,10 @@ module Ginseng
       # 例外メッセージで userinfo の代わりに出す文字列。→ `filter_password`
       FILTERED = '[FILTERED]'.freeze
 
+      # `ConnectionError` ではないが、待てば通りうる失敗の文言の頭 (#74)。→ `transient?`
+      # ⚠ 末尾の空白まで見る（`BUSYKEY` / `BUSYGROUP` は、待っても通らない別の失敗）。
+      TRANSIENT_PREFIXES = ['LOADING ', 'BUSY '].freeze
+
       attr_reader :redis, :config
 
       def initialize(params = {})
@@ -56,7 +60,7 @@ module Ginseng
         return retrying('SETEX', key) {redis.call('SETEX', create_key(key), ttl, value)}
       end
 
-      # 🔴🔴 **`INCR` だけは再送しない (#56)。**
+      # 🔴🔴 **`INCR` は、接続が張れなかったときしか再送しない (#56)。**
       #
       # ⚠⚠ **冪等ではないので、「届いたか分からない」失敗で撃ち直すとカウンタが
       # 二重に進む**。応答を受け取る前に切れただけなら、Redis 側では**実行済みかもしれない**。
@@ -66,7 +70,8 @@ module Ginseng
       # ⚠ **再送してよいのは「確実に届いていない」ときだけ** — 接続そのものが張れなかった
       # （`CannotConnectError`）場合。🔴 `ReadTimeoutError` / `WriteTimeoutError` / 素の
       # `ConnectionError` は**曖昧**なので再送しない。⚠⚠ `CommandError`（値が数字でない等）は
-      # サーバが答えているので、再送しても同じ結果になる。
+      # サーバが答えているので再送しない。⚠ `LOADING` / `BUSY` は実行されていないと分かるので
+      # 再送しても安全だが、`INCR` では線引きを広げていない (#74)。
       #
       # ⚠ **他のコマンド（`GET` / `SET` / `SETEX` / `EXISTS` / `UNLINK` / `SAVE`）は実質冪等**なので、
       # 曖昧な失敗でも再送する。どちらの線引きも `transient?` にある (#74)。
@@ -223,12 +228,13 @@ module Ginseng
       # ⚠ **撃ち直す側を並べる。** 🔴 以前は全部の例外を撃ち直していたので、`NoMethodError` や、
       # サーバーが答えている失敗（`WRONGTYPE` / `OOM` / `MISCONF` / 認証）でも約 2 秒待たせていた。
       # ⚠ `READONLY` / `MASTERDOWN` も `ConnectionError` に入る（redis-client の分類。昇格で直りうる）。
-      # ⚠ `LOADING` は `ConnectionError` ではないが、Redis の再起動の直後だけ返るので撃ち直す。
-      # redis-client に専用のクラスが無いので、文言の頭で見る。
+      # ⚠ `LOADING`（再起動の直後）と `BUSY`（長いスクリプトの実行中）は、サーバーが実行せずに断った
+      # 一時的な失敗なので撃ち直す。redis-client に専用のクラスが無いので、文言の頭で見る。
       def transient?(error, idempotent:)
         return error.is_a?(RedisClient::CannotConnectError) unless idempotent
         return true if error.is_a?(RedisClient::ConnectionError)
-        return error.is_a?(RedisClient::CommandError) && error.message.start_with?('LOADING ')
+        return false unless error.is_a?(RedisClient::CommandError)
+        return error.message.start_with?(*TRANSIENT_PREFIXES)
       end
 
       # 失敗の行に載せる、何をしていたかの手掛かり (#73)。
