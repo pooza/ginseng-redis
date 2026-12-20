@@ -107,6 +107,12 @@ module Ginseng
 
         assert_raise(Error) {@service.incr(SecureRandom.hex)}
         assert_equal(1, client.calls)
+
+        client = RaisingClient.new(RedisClient::CommandError.parse('LOADING Redis is loading the dataset in memory'))
+        @service.instance_variable_set(:@redis, client)
+
+        assert_raise(Error) {@service.incr(SecureRandom.hex)}
+        assert_equal(1, client.calls)
       end
 
       # 🔴🔴 **前提そのものを固定する (#56)。**
@@ -144,22 +150,72 @@ module Ginseng
         return logger
       end
 
-      # ⚠ **再送の行にも `command:` が付くこと (#73)。** 🔴 付いていなかった頃は、
-      # `GET` の再送と `EXISTS` の再送をログで区別できなかった。
-      def test_retried_failures_carry_the_command
-        {
+      def idempotent_calls
+        return {
           'GET' => -> {@service.get('a:b')},
           'SET' => -> {@service.set('a:b', 1)},
           'SETEX' => -> {@service.setex('a:b', 10, 1)},
           'EXISTS' => -> {@service.key?('a:b')},
           'UNLINK' => -> {@service.unlink('a:b')},
           'SAVE' => -> {@service.save},
-        }.each do |command, call|
+        }
+      end
+
+      # ⚠ **再送の行にも `command:` が付くこと (#73)。** 🔴 付いていなかった頃は、
+      # `GET` の再送と `EXISTS` の再送をログで区別できなかった。
+      def test_retried_failures_carry_the_command
+        idempotent_calls.each do |command, call|
           logger = failing_service(RedisClient::CannotConnectError)
 
           assert_raise(Error) {call.call}
           assert_equal([command] * 3, logger.logs.map {|_, log| log[:command]}, command)
           assert_equal([1, 2, 3], logger.logs.map {|_, log| log[:count]}, command)
+        end
+      end
+
+      # 🔴 **待っても通らない失敗は撃ち直さない (#74)。** 1 回で諦め、包む型と文言は変えない。
+      def test_hopeless_failures_are_not_retried
+        [
+          NoMethodError.new('undefined method'),
+          TypeError.new('Unsupported command argument type'),
+          ArgumentError.new('LOADING is not a Redis error here'),
+          RedisClient::ProtocolError.new('broken'),
+          *[
+            'WRONGTYPE Operation against a key', 'OOM command not allowed', 'NOAUTH Authentication required.',
+            'MISCONF Redis is configured to save RDB snapshots', 'ERR not a LOADING error'
+          ].map {|message| RedisClient::CommandError.parse(message)},
+        ].each do |error|
+          idempotent_calls.each do |command, call|
+            logger = failing_service(error)
+
+            raised = assert_raise(Error, error.message) {call.call}
+            assert_equal(error.message, raised.message)
+            assert_same(error, raised.cause)
+            assert_equal(1, @service.redis.calls, "#{command} #{error.message}")
+            assert_equal([[1, false, command]], logger.logs.map {|_, log| log.values_at(:count, :retried, :command)})
+          end
+        end
+      end
+
+      # ⚠ **待てば通りうる失敗は、従来どおり撃ち直す (#74)。** 応答を待ち切れなかった場合・切れた接続を
+      # 掴んだ場合と、再起動の直後（`LOADING`）・昇格の途中（`READONLY` / `MASTERDOWN`）。
+      def test_transient_failures_are_retried
+        [
+          RedisClient::ConnectionError.new('closed'),
+          RedisClient::CannotConnectError.new('refused'),
+          RedisClient::ReadTimeoutError.new('timeout'),
+          *[
+            'LOADING Redis is loading the dataset in memory',
+            "READONLY You can't write against a read only replica.", 'MASTERDOWN Link with MASTER is down'
+          ].map {|message| RedisClient::CommandError.parse(message)},
+        ].each do |error|
+          idempotent_calls.each do |command, call|
+            logger = failing_service(error)
+
+            assert_raise(Error, error.message) {call.call}
+            assert_equal(3, @service.redis.calls, "#{command} #{error.message}")
+            assert_equal(3, logger.logs.count {|_, log| log[:retried]})
+          end
         end
       end
 
@@ -184,14 +240,18 @@ module Ginseng
       # 🔴 **不正な UTF-8 を含むキーでも、ログと再送を止めない (#78 Codex P2)。** 文字列のまま
       # 正規表現を当てると `ArgumentError` が rescue の中で上がり、再送も `Error` への包み直しも飛んでいた。
       # ⚠ 通る経路は 2 つある（リリース前レビュー）。`prefix` が無ければ接続の失敗（クライアントは 3 回
-      # 呼ばれる）、`prefix` があれば `create_key` の `ArgumentError`（クライアントに届く前。0 回）。
+      # 呼ばれる）、`prefix` があれば `create_key` の `ArgumentError`（クライアントに届く前。0 回で、
+      # プログラム側の失敗なので撃ち直さない・#74）。
       # どちらでも、ログを作る側が上げないことを見る。
       def test_key_prefix_survives_invalid_utf8
-        [[@service, 'cache:', 3], [PrefixedService.new, 'ginseng_redis_test:cache:', 0]].each do |service, expected, calls|
+        [
+          [@service, 'cache:', 3, 3],
+          [PrefixedService.new, 'ginseng_redis_test:cache:', 0, 1],
+        ].each do |service, expected, calls, lines|
           logger = failing_service(RedisClient::CannotConnectError, service:)
 
           assert_raise(Error) {service.get("cache:\xFF".dup.force_encoding(Encoding::UTF_8))}
-          assert_equal([expected] * 3, logger.logs.map {|_, log| log[:key_prefix]})
+          assert_equal([expected] * lines, logger.logs.map {|_, log| log[:key_prefix]})
           assert_equal(calls, service.redis.calls)
         end
       end
